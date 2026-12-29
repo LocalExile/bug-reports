@@ -1,0 +1,209 @@
+# Copy this template to LocalExile/bug-reports/.github/workflows/bug-triage.yml
+name: Bug Report Triage
+
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: bug-triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    if: contains(github.event.issue.labels.*.name, 'in-game-bug')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auto-label by category/source/area and detect duplicates
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const body = issue.body || "";
+            const title = issue.title || "";
+
+            const ALLOWED_CATEGORIES = new Set([
+              "gameplay",
+              "combat",
+              "quest",
+              "ui",
+              "crash",
+              "other",
+            ]);
+            const ALLOWED_SOURCES = new Set(["in-game", "waypoint", "crash"]);
+
+            const labelsToAdd = new Set();
+
+            // 1. Extract category from title `[Bug][<category>]` or metadata table
+            let category = null;
+            const titleCat = title.match(/^\[Bug\]\[([a-z0-9_-]+)\]/i);
+            if (titleCat && ALLOWED_CATEGORIES.has(titleCat[1].toLowerCase())) {
+              category = titleCat[1].toLowerCase();
+            } else {
+              const tableCat = body.match(/\|\s*Category\s*\|\s*`?([a-z0-9_-]+)`?\s*\|/i);
+              if (tableCat && ALLOWED_CATEGORIES.has(tableCat[1].toLowerCase())) {
+                category = tableCat[1].toLowerCase();
+              }
+            }
+            if (category) {
+              labelsToAdd.add(`category:${category}`);
+            }
+
+            // 2. Extract source from metadata table
+            const tableSource = body.match(/\|\s*Source\s*\|\s*`?([a-z0-9_-]+)`?\s*\|/i);
+            if (tableSource && ALLOWED_SOURCES.has(tableSource[1].toLowerCase())) {
+              labelsToAdd.add(`source:${tableSource[1].toLowerCase()}`);
+            }
+
+            // 3. Extract area ID from metadata table: `| Area | Highgate (`2_9_town`) |`
+            let areaId = null;
+            const areaMatch = body.match(/\|\s*Area\s*\|[^|\n]*\(`([A-Za-z0-9_.-]+)`\)/);
+            if (areaMatch) {
+              areaId = areaMatch[1].toLowerCase().replace(/[^a-z0-9_.-]/g, "").slice(0, 40);
+              if (areaId) {
+                labelsToAdd.add(`area:${areaId}`);
+              }
+            }
+
+            // Ensure labels exist and apply only missing ones
+            const existingNames = new Set((issue.labels || []).map((l) => l.name));
+            const newLabels = [...labelsToAdd].filter((name) => !existingNames.has(name));
+
+            for (const name of newLabels) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch (err) {
+                if (err.status === 404) {
+                  const color = name.startsWith("category:")
+                    ? "1d76db"
+                    : name.startsWith("area:")
+                      ? "0e8a16"
+                      : "5319e7";
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name,
+                    color,
+                    description: `Auto-applied by bug-triage (${name})`,
+                  });
+                }
+              }
+            }
+
+            if (newLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issue.number,
+                labels: newLabels,
+              });
+            }
+
+            // 4. Duplicate detection against recent open `in-game-bug` issues
+            const STOPWORDS = new Set([
+              "the", "and", "for", "with", "that", "this", "from", "when",
+              "into", "after", "before", "bug", "error", "issue", "crash",
+            ]);
+
+            function tokenize(text) {
+              return new Set(
+                text
+                  .toLowerCase()
+                  .replace(/^\[bug\]\[[^\]]+\]\s*/i, "")
+                  .replace(/[^a-z0-9]+/g, " ")
+                  .split(/\s+/)
+                  .filter((w) => w.length >= 3 && !STOPWORDS.has(w)),
+              );
+            }
+
+            const targetTokens = tokenize(title);
+            if (targetTokens.size === 0) return;
+
+            const openIssues = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "in-game-bug",
+              per_page: 100,
+              sort: "updated",
+              direction: "desc",
+            });
+
+            const candidates = [];
+            for (const other of openIssues.data) {
+              if (other.number === issue.number || other.pull_request) continue;
+              const otherTokens = tokenize(other.title || "");
+              if (otherTokens.size === 0) continue;
+
+              let overlap = 0;
+              for (const tok of targetTokens) {
+                if (otherTokens.has(tok)) overlap++;
+              }
+              const union = new Set([...targetTokens, ...otherTokens]).size;
+              let score = union > 0 ? overlap / union : 0;
+
+              // Small boost when area matches
+              if (areaId && (other.body || "").toLowerCase().includes(`\`${areaId}\``)) {
+                score += 0.15;
+              }
+
+              if (score >= 0.45 && overlap >= 2) {
+                candidates.push({ number: other.number, title: other.title, score });
+              }
+            }
+
+            candidates.sort((a, b) => b.score - a.score);
+            const top = candidates.slice(0, 3);
+            if (top.length === 0) return;
+
+            const marker = "<!-- localexile-bug-triage-duplicates -->";
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issue.number,
+              per_page: 50,
+            });
+            if (comments.data.some((c) => (c.body || "").includes(marker))) {
+              return;
+            }
+
+            const listLines = top.map(
+              (c) => `- #${c.number} — ${c.title} (similarity ${(Math.min(1, c.score) * 100).toFixed(0)}%)`,
+            );
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: [
+                marker,
+                "Possible related or duplicate open bug reports:",
+                ...listLines,
+              ].join("\n"),
+            });
+
+            if (!existingNames.has("possible-duplicate")) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: "possible-duplicate" });
+              } catch (err) {
+                if (err.status === 404) {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: "possible-duplicate",
+                    color: "cfd3d7",
+                    description: "Flagged by bug-triage as a potential duplicate",
+                  });
+                }
+              }
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issue.number,
+                labels: ["possible-duplicate"],
+              });
+            }
